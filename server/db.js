@@ -124,6 +124,9 @@ async function initCompCache() {
         source        TEXT DEFAULT 'redfin',
         fetched_at    TIMESTAMPTZ DEFAULT NOW()
       );
+      -- Older databases have sold_comps without nbhc. The column must exist BEFORE idx_sc_nbhc is created,
+      -- otherwise this whole multi-statement block fails and rolls back on every boot.
+      ALTER TABLE sold_comps ADD COLUMN IF NOT EXISTS nbhc TEXT;
       CREATE INDEX IF NOT EXISTS idx_sc_zip      ON sold_comps(zip);
       CREATE INDEX IF NOT EXISTS idx_sc_sqft     ON sold_comps(sqft);
       CREATE INDEX IF NOT EXISTS idx_sc_sold     ON sold_comps(sold_price);
@@ -135,8 +138,6 @@ async function initCompCache() {
       -- Add nbhc column if upgrading existing DB
       ALTER TABLE sold_comps ADD COLUMN IF NOT EXISTS nbhc TEXT;
       CREATE INDEX IF NOT EXISTS idx_sc_zip_beds ON sold_comps(zip, beds, sqft);
-      -- Unique constraint to prevent duplicate comps from reseeding
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_sc_unique ON sold_comps(zip, address, sold_date, sold_price) WHERE address IS NOT NULL;
       CREATE TABLE IF NOT EXISTS nbhc_arv_stats (
         nbhc          TEXT PRIMARY KEY,
         county        TEXT DEFAULT 'Hillsborough',
@@ -152,6 +153,10 @@ async function initCompCache() {
     `);
     console.log('✅ comp_cache + market_data tables ready');
   } catch(e) { console.warn('cache/market init:', e.message); }
+  // Unique constraint to prevent duplicate comps from reseeding (separate so legacy duplicates can't roll back the block above)
+  try {
+    await pool.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_sc_unique ON sold_comps(zip, address, sold_date, sold_price) WHERE address IS NOT NULL`);
+  } catch(e) { console.warn('sold_comps unique index skipped:', e.message); }
 }
 
 async function getCachedComps(addressKey) {

@@ -182,7 +182,8 @@ function trackAPICall(model, maxTokens) {
   _dailyCalls.count++;
   const isSonnet = !!(model && model.includes('sonnet'));
   if (isSonnet) _dailyCalls.sonnet++; else _dailyCalls.haiku++;
-  _dailyCalls.usd += isSonnet ? 0.06 : ((maxTokens || 0) >= 2000 ? 0.015 : 0.004);
+  const _cost = isSonnet ? 0.06 : ((maxTokens || 0) >= 2000 ? 0.015 : 0.004);
+  _dailyCalls.usd += _cost;
   // Log every 10 calls
   if (_dailyCalls.count % 10 === 0) {
     console.log(`[COST] Today: ${_dailyCalls.count} calls (${_dailyCalls.haiku} haiku + ${_dailyCalls.sonnet} sonnet) ~$${_dailyCalls.usd.toFixed(2)} est`);
@@ -192,7 +193,17 @@ function trackAPICall(model, maxTokens) {
     console.error(`[COST] DAILY CAP HIT: ${_dailyCalls.count} calls (~$${dailySpend().toFixed(2)}) today — halting further API calls`);
     throw new Error('Daily API call limit reached — Urban will resume tomorrow');
   }
+  return _cost;
 }
+
+// Set while the Anthropic API is rejecting our key / billing (shown in /api/stats as apiKeyProblem; clears on the next good call)
+let _apiKeyProblem = null;
+function isLLMAuthError(e) {
+  const m = String((e && e.message) || e || '');
+  return !!e && (e.status === 401 || e.status === 403 || /authentication_error|invalid x-api-key|credit balance is too low|permission_error/i.test(m));
+}
+// A verdict refresh that failed for one deal isn't retried on every view of that deal
+const _regenCooldown = {};
 
 function getAnthropic() {
   if (!_anthropic) {
@@ -204,8 +215,18 @@ function getAnthropic() {
   return {
     messages: {
       create: (opts) => {
-        trackAPICall(opts.model, opts.max_tokens);
-        return _anthropic.messages.create(opts);
+        const cost = trackAPICall(opts.model, opts.max_tokens);
+        return _anthropic.messages.create(opts).then(
+          (r) => { _apiKeyProblem = null; return r; },
+          (err) => {
+            // Calls the API rejects up front (bad key, billing, rate limit, bad request) cost nothing — don't charge the budget for them
+            if (err && [400, 401, 403, 404, 429].includes(err.status)) _dailyCalls.usd = Math.max(0, _dailyCalls.usd - cost);
+            if (isLLMAuthError(err)) {
+              const now = new Date().toISOString();
+              _apiKeyProblem = { since: (_apiKeyProblem && _apiKeyProblem.since) || now, lastAt: now, status: err.status || null, message: String(err.message || err).slice(0, 200) };
+            }
+            throw err;
+          });
       }
     }
   };
@@ -3861,9 +3882,13 @@ app.get('/api/underwrite/:uid', auth, async (req, res) => {
       deal: Object.assign({}, uw.deal || {}, _ask > 0 ? { askingPrice: _ask } : {}),
       financials: Object.assign({}, uw.financials || {}),
     });
-    if (_stale) {
+    const _cdKey = uid.toLowerCase().trim();
+    const _coolingDown = _regenCooldown[_cdKey] && (Date.now() - _regenCooldown[_cdKey] < 10 * 60 * 1000);
+    if (_stale && !_coolingDown) {
       await regenerateVerdict(_view);   // math + one cheap Haiku verdict call
+      if (!(_view.lastRegenAt && _view.lastRegenAt !== uw.lastRegenAt)) _regenCooldown[_cdKey] = Date.now();   // call failed: leave it alone for 10 min
       if (_view.lastRegenAt && _view.lastRegenAt !== uw.lastRegenAt) {
+        delete _regenCooldown[_cdKey];
         const _key = underwrites[uid] ? uid : Object.keys(underwrites).find(k => underwrites[k] === uw);
         Object.assign(uw, {
           verdict: _view.verdict, score: _view.score, verdictReason: _view.verdictReason,
@@ -4540,6 +4565,7 @@ app.get('/api/stats', auth, (req, res) => {
     }));
   res.json({
     dbAvailable: DB.isAvailable(),
+    apiKeyProblem: _apiKeyProblem,
     apiToday: { calls: _dailyCalls.date === new Date().toDateString() ? _dailyCalls.count : 0, estSpendUsd: parseFloat(dailySpend().toFixed(2)), dailyBudgetUsd: DAILY_BUDGET_USD, autoUnderwriteMaxPerCycle: AUTO_MAX_PER_CYCLE },
     arvAccuracy,
     totalUnderwritten: all.length,
@@ -5242,7 +5268,10 @@ async function refreshStaleVerdicts(sheetDeals, max = 40) {
         financials: Object.assign({}, uw.financials || {}),
       });
       await regenerateVerdict(view);
-      if (!view.lastRegenAt || view.lastRegenAt === uw.lastRegenAt) continue;   // Haiku call failed — retry next cycle
+      if (!view.lastRegenAt || view.lastRegenAt === uw.lastRegenAt) {            // Haiku call failed — retry next cycle
+        if (_apiKeyProblem && Date.now() - Date.parse(_apiKeyProblem.lastAt) < 15000) break;   // key/billing problem: no point trying the rest
+        continue;
+      }
       Object.assign(uw, {
         verdict: view.verdict, score: view.score, verdictReason: view.verdictReason,
         recommendation: view.recommendation, offerStrategy: view.offerStrategy,
@@ -5381,10 +5410,13 @@ async function serverAutoUnderwrite() {
       } catch(e) {
         const isRL = e.status === 429 || (e.message||'').includes('rate_limit');
         const isCap = (e.message||'').includes('Daily API call limit');
-        if (isRL || isCap) {
+        const isAuth = isLLMAuthError(e);
+        if (isRL || isCap || isAuth) {
           // Not this deal's fault — don't count it as a failed attempt
           if (_autoTries[_k]) _autoTries[_k].n = Math.max(0, _autoTries[_k].n - 1);
-          console.log(isCap ? '💰 Server auto-batch: daily API cap reached — resuming tomorrow' : '⏳ Server auto-batch: rate limited — will retry in next cycle (10 min)');
+          console.log(isAuth ? '🔑 Server auto-batch: the Anthropic API rejected our key/billing (' + String(e.message).slice(0, 90) + ') — deals stay queued; fix ANTHROPIC_API_KEY and they run automatically'
+                    : isCap ? '💰 Server auto-batch: daily API cap reached — resuming tomorrow'
+                    : '⏳ Server auto-batch: rate limited — will retry in next cycle (10 min)');
           rlHit = true;
         } else {
           console.log(`⚠️ Server auto-batch: ${deal.address} failed: ${e.message}`);
