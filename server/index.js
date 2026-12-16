@@ -135,6 +135,27 @@ app.get('/', (req, res) => {
 // Public health endpoint — Railway healthcheck uses this (no auth required)
 // ── ADMIN: Clear Derek's Seen tab to force email reprocessing ────────────────app.get('/api/debug',requireAdmin,(req,res)=>res.json({globalDealsExists:typeof global.deals!=='undefined',globalDealsCount:Array.isArray(global.deals)?global.deals.length:'not array',liveDealsExists:typeof liveDeals!=='undefined'}));
 app.get('/health', (req, res) => res.json({ ok: true, ts: Date.now(), v: 'EMBEDDED_HTML_5a9e0de', htmlLen: EMBEDDED_HTML.length }));
+
+// ── RECENT LOGS (admin only) ──────────────────────────────────────────────────
+// Keeps the last ~400 console lines in memory so the auto-underwriter can be checked without Railway access.
+const _logRing = [];
+for (const _lvl of ['log', 'warn', 'error']) {
+  const _orig = console[_lvl].bind(console);
+  console[_lvl] = (...args) => {
+    try {
+      const txt = args.map(a => typeof a === 'string' ? a : (a && a.message) || JSON.stringify(a)).join(' ').slice(0, 400);
+      _logRing.push(new Date().toISOString().slice(11, 19) + ' ' + (_lvl === 'log' ? '' : _lvl.toUpperCase() + ' ') + txt);
+      if (_logRing.length > 400) _logRing.shift();
+    } catch (_e) { /* never let logging break the app */ }
+    _orig(...args);
+  };
+}
+app.get('/api/recent-logs', (req, res) => {
+  const user = USERS[req.headers['x-urban-token'] || req.query.token];
+  if (!user || user.role !== 'admin') return res.status(403).json({ error: 'admin only' });
+  const n = Math.min(parseInt(req.query.n, 10) || 150, 400);
+  res.json({ now: new Date().toISOString(), lines: _logRing.slice(-n) });
+});
 // Real deploy marker: Railway sets RAILWAY_GIT_COMMIT_SHA on every deploy (used to be a hard-coded string that never changed)
 const DEPLOY_VERSION = (process.env.RAILWAY_GIT_COMMIT_SHA || '').slice(0, 7) || 'dec16-one-cost-model';
 app.get('/api/version', auth, (req, res) => res.json({ 
@@ -5239,6 +5260,7 @@ async function refreshStaleVerdicts(sheetDeals, max = 40) {
 
 async function serverAutoUnderwrite() {
   if (serverBatchRunning) return;
+  let _runAgainSoon = false;   // backlog left after a productive cycle -> continue in ~45s instead of waiting 10 minutes
   try {
     serverBatchRunning = true;
 
@@ -5373,12 +5395,16 @@ async function serverAutoUnderwrite() {
     if (successCount > 0) {
       await saveBrain().catch(() => {});
       console.log(`🏁 Server auto-batch: ${successCount}/${batch.length} underwritten (${pending.length - successCount} still pending)`);
+      // A backlog (e.g. after a busy day) drains in small, paced batches — still bounded by the per-deal
+      // retry limit and the daily budget, which are checked at the start of every cycle.
+      if (pending.length > batch.length && !rlHit) _runAgainSoon = true;
     }
   } catch(e) {
     console.log('Server auto-batch error:', e.message);
   } finally {
     serverBatchRunning = false;
   }
+  if (_runAgainSoon) setTimeout(serverAutoUnderwrite, 45 * 1000);
 }
 
 // Run every 10 minutes, 24/7 — no login needed
