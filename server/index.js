@@ -470,7 +470,81 @@ async function resolvePhotoUrl(url, uid) {
   return url;
 }
 
+// ── Duplicate sheet rows ─────────────────────────────────────────────────────────────────────────
+// Derek sometimes writes the SAME email twice (two overlapping runs add rows a second apart, each with a
+// slightly different AI extraction), and a wholesaler can re-send a deal. The list, the underwriter and the
+// auto-batch must all see each property ONCE with ONE deterministic set of details — otherwise desktop and
+// mobile can end up showing different copies of the same house. Same deal = same address (case, punctuation
+// and a trailing state / ZIP are ignored).
+function dealKey(addr) {
+  const s = String(addr || '').toLowerCase().replace(/[.,#]/g, ' ').replace(/\s+/g, ' ').trim()
+    .replace(/\s+\d{5}(?:-\d{4})?$/, '');
+  const t = s.replace(/\s+(?:florida|fl)$/, '');
+  return (t.split(' ').length >= 2 ? t : s).trim();
+}
+const DUP_ARRIVAL_WINDOW_MS = 2 * 60 * 1000;   // rows this close together are one email processed twice
+const _isBlankVal = v => v == null || String(v).trim() === '';
+const _dealTs = d => { const t = Date.parse(d && d.dateReceived); return Number.isFinite(t) ? t : 0; };
+function _dealCompleteness(d) {
+  let n = 0;
+  for (const k of Object.keys(d)) if (k !== 'uid' && k !== 'needsAddress' && !_isBlankVal(d[k])) n++;
+  return n;
+}
+// Collapse rows for the same property into one deal. The NEWEST arrival is authoritative (a re-sent deal with
+// a new price replaces the old one); inside one arrival the most complete row leads and the rest only fill its
+// blanks. Fully deterministic: completeness → later sheet row. Rows with no real address are never merged.
+function mergeDuplicateDeals(rows, opts) {
+  const hasUw = (opts && opts.hasUnderwrite) || (() => false);
+  const groups = new Map();
+  const slots = [];                                   // output order = order each property first appears in the sheet
+  rows.forEach((d, i) => {
+    const key = d.needsAddress ? '' : dealKey(d.uid || d.address);
+    if (!key) { slots.push(d); return; }
+    let g = groups.get(key);
+    if (!g) { g = []; groups.set(key, g); slots.push(g); }
+    g.push({ d, i });
+  });
+  let merged = 0;
+  const deals = slots.map(s => {
+    if (!Array.isArray(s)) return s;
+    if (s.length === 1) return s[0].d;
+    merged += s.length - 1;
+    const byTime = s.slice().sort((a, b) => _dealTs(a.d) - _dealTs(b.d) || a.i - b.i);
+    const arrivals = [[byTime[0]]];
+    for (let j = 1; j < byTime.length; j++) {
+      if (_dealTs(byTime[j].d) - _dealTs(byTime[j - 1].d) <= DUP_ARRIVAL_WINDOW_MS) arrivals[arrivals.length - 1].push(byTime[j]);
+      else arrivals.push([byTime[j]]);
+    }
+    const lead = (x, y) => _dealCompleteness(y.d) - _dealCompleteness(x.d) || y.i - x.i;
+    const ordered = [];
+    for (let a = arrivals.length - 1; a >= 0; a--) ordered.push(...arrivals[a].slice().sort(lead));
+    const best = Object.assign({}, ordered[0].d);
+    for (let j = 1; j < ordered.length; j++) {
+      const o = ordered[j].d;
+      for (const k of Object.keys(o)) {
+        if (k === 'uid' || k === 'needsAddress') continue;
+        if (_isBlankVal(best[k]) && !_isBlankVal(o[k])) best[k] = o[k];
+      }
+    }
+    // keep the address spelling an existing underwrite is stored under, so nothing is orphaned
+    if (!hasUw(best.uid)) {
+      const withUw = ordered.find(x => hasUw(x.d.uid));
+      if (withUw) { best.uid = withUw.d.uid; best.address = withUw.d.address; }
+    }
+    return best;
+  });
+  return { deals, merged };
+}
+let _sheetStats = { at: null, rows: 0, deals: 0, duplicateRowsMerged: 0 };
 async function getDealsFromSheet() {
+  const rows = await readDealRowsFromSheet();
+  const { deals, merged } = mergeDuplicateDeals(rows, { hasUnderwrite: uid => !!underwrites[uid] });
+  _sheetStats = { at: new Date().toISOString(), rows: rows.length, deals: deals.length, duplicateRowsMerged: merged };
+  return deals;
+}
+
+// Every row of the Active Deals tab, parsed as-is (duplicates included — getDealsFromSheet merges them).
+async function readDealRowsFromSheet() {
   const s = getSheets();
   const res = await s.spreadsheets.values.get({ spreadsheetId: SHEET_ID, range: 'Active Deals!A1:CV2000' });
   const rows = res.data.values || [];
@@ -3689,7 +3763,7 @@ app.get('/api/deals', auth, async (req, res) => {
       console.log('⚠️ Sheet read failed — serving cached deals:', _e.message);
     }
     if (deals) {
-      const _k = s => String(s || '').toLowerCase().trim();
+      const _k = dealKey;
       const _sheetKeys = new Set();
       deals.forEach(d => { _sheetKeys.add(_k(d.uid)); _sheetKeys.add(_k(d.address)); });
       // Keep deals added in-app (manual / auto) that aren't written to the sheet yet
@@ -3832,7 +3906,17 @@ app.get('/api/deals', auth, async (req, res) => {
         wholesalerInflationWarning: wsProfile?.inflationWarning || wsProfile?.verifiedInflator || false,
       };
     });
-    res.json(out.filter(Boolean));
+    // Final guarantee at the API boundary: one row per property, whatever fed the list (sheet rows,
+    // in-app manual deals, cached deals). First occurrence wins; the sheet rows come first.
+    const _seenOut = new Set();
+    res.json(out.filter(r => {
+      if (!r) return false;
+      const k = dealKey(r.uid || r.address);
+      if (!k) return true;
+      if (_seenOut.has(k)) return false;
+      _seenOut.add(k);
+      return true;
+    }));
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -4566,6 +4650,7 @@ app.get('/api/stats', auth, (req, res) => {
   res.json({
     dbAvailable: DB.isAvailable(),
     apiKeyProblem: _apiKeyProblem,
+    sheet: _sheetStats,
     apiToday: { calls: _dailyCalls.date === new Date().toDateString() ? _dailyCalls.count : 0, estSpendUsd: parseFloat(dailySpend().toFixed(2)), dailyBudgetUsd: DAILY_BUDGET_USD, autoUnderwriteMaxPerCycle: AUTO_MAX_PER_CYCLE },
     arvAccuracy,
     totalUnderwritten: all.length,
@@ -5133,6 +5218,12 @@ app.listen(PORT, async () => {
       console.log('⚠️ Postgres empty or unavailable — starting fresh');
     }
   } // end if (DB.isAvailable())
+
+  // Warm the in-memory deal list so single-deal actions (underwrite, chat, override) work right after a
+  // restart, before anyone has opened the list. /api/deals refreshes it from the sheet on every call.
+  getDealsFromSheet()
+    .then(rows => { if (!global.deals || !global.deals.length) global.deals = rows; console.log('✅ Deal list warmed from sheet: ' + rows.length + ' deals (' + _sheetStats.duplicateRowsMerged + ' duplicate rows merged)'); })
+    .catch(e => console.log('⚠️ Deal list warm-up failed (the list loads on first request):', e.message));
 
   // RESTORE BRAIN + VERDICT INDEX FROM SHEET ON EVERY STARTUP
   // This is what keeps Grant's corrections and past underwrites alive across redeploys
