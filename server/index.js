@@ -3868,9 +3868,13 @@ app.get('/api/deals', auth, async (req, res) => {
     const _geoKeys = targetDeals.map(d => `${d.address}|${d.city||''}|FL`.toLowerCase().trim());
     const _geoMap = await DB.getGeocodesForKeys(_geoKeys).catch(() => ({}));
 
+    // Stored underwrites are keyed by the address as it was spelled when they ran. Find the right one whatever the
+    // case / state / ZIP spelling ("14944 BALOUGH RD" vs "14944 Balough Rd") so a finished deal never shows as PENDING.
+    const _uwIdx = new Map();
+    for (const _k of Object.keys(underwrites)) { const _dk = dealKey(_k); if (_dk && !_uwIdx.has(_dk)) _uwIdx.set(_dk, _k); }
     const out = targetDeals.map(d => {
       const uid = d.uid || `${d.address}-${d.dateReceived}`;
-      const uw  = underwrites[uid];
+      const uw  = underwrites[uid] || underwrites[_uwIdx.get(dealKey(uid))] || underwrites[_uwIdx.get(dealKey(d.address))];
       if (uw && uw.archived) return null; // logged as Lost to Buyer or Purchased — out of the active pipeline
       const _geo = _geoMap[`${d.address}|${d.city||''}|FL`.toLowerCase().trim()];
 
@@ -3989,8 +3993,10 @@ app.get('/api/underwrite/:uid', auth, async (req, res) => {
   // 2. Try address-based lookup across all stored underwrites
   if (!uw) {
     const addr = uid.toLowerCase().trim();
+    const _want = dealKey(uid);   // same property whatever the case / state / ZIP spelling — matches what the list does
     uw = Object.values(underwrites).find(u =>
-      (u.deal?.address || u.address || '').toLowerCase().trim() === addr
+      (u.deal?.address || u.address || '').toLowerCase().trim() === addr ||
+      (_want && dealKey(u.deal?.address || u.address) === _want)
     );
   }
   // 3. Try Postgres directly (handles old row-number UIDs)
@@ -5494,13 +5500,20 @@ async function serverAutoUnderwrite() {
         console.log('⚠️ Auto-batch skipped: could not read underwrites from the database — not risking duplicate underwrites');
         return;
       }
+      let _synced = 0;
       for (const [k, v] of Object.entries(allDbKeys)) {
         if (v.verdict) {
           dbUnderwritten.add(k.toLowerCase().trim());
           const da = v.deal?.address || v.address || '';
           if (da) dbUnderwritten.add(da.toLowerCase().trim());
+          // The database is shared: during a deploy the OLD container can save an underwrite moments after this one
+          // loaded its copy. The batch (reads the DB) then counts the deal as done while the list (reads memory) kept
+          // showing it as PENDING/null until the next restart. Pull anything we're missing into memory — never
+          // overwrite what this instance already has.
+          if (!underwrites[k]) { underwrites[k] = v; _synced++; }
         }
       }
+      if (_synced) console.log(`🔄 Synced ${_synced} underwrite(s) saved by another server instance into memory`);
     }
     // Also include anything in memory with a verdict
     for (const [k, v] of Object.entries(underwrites)) {
