@@ -4144,18 +4144,33 @@ app.post('/api/underwrite-by-address/:address', auth, async (req, res) => {
       return res.json({ skipped: true, verdict: deal.underwriteStatus });
     }
 
-    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive' });
-    const send = msg => res.write(`data: ${JSON.stringify(msg)}\n\n`);
+    // Same cost rules as the background batch: never pay twice for a property that is being underwritten right now
+    // (Derek fires this the moment a row lands, which can coincide with the batch), and stop once today's budget is spent.
+    const _fk = dealKey(deal.address);
+    if (_uwInFlight.has(_fk)) {
+      console.log(`Auto-underwrite: ${deal.address} is already being underwritten — skipping`);
+      return res.json({ skipped: true, inFlight: true });
+    }
+    if (!deep && dailySpend() >= DAILY_BUDGET_USD) {
+      console.log(`💰 Auto-underwrite skipped for ${deal.address}: today's estimated API spend reached the $${DAILY_BUDGET_USD} budget (the background batch picks it up later)`);
+      return res.json({ skipped: true, budget: true });
+    }
+    _uwInFlight.add(_fk);
+    try {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive' });
+      const send = msg => res.write(`data: ${JSON.stringify(msg)}\n\n`);
 
-    send({ status: deep ? '🔍 Deep analysis: running 3 parallel comp searches (Zillow + Redfin + county records)...' : `Fetching comps for ${deal.address}...` });
-    const comps = deep
-      ? await fetchDeepComps(deal.address, deal.city, deal.state, deal.zip, deal.beds, deal.baths, deal.sqft, deal.propertyType)
-      : await fetchComps(deal.address, deal.city, deal.state, deal.zip, deal);
-    send({ status: `Got ${comps.length} comps — ${deep ? 'running Sonnet deep analysis' : 'underwriting'}...` });
+      send({ status: deep ? '🔍 Deep analysis: running 3 parallel comp searches (Zillow + Redfin + county records)...' : `Fetching comps for ${deal.address}...` });
+      // A failed comp lookup must not kill the underwrite (the background batch already treats it as "no comps")
+      const comps = (deep
+        ? await fetchDeepComps(deal.address, deal.city, deal.state, deal.zip, deal.beds, deal.baths, deal.sqft, deal.propertyType).catch(() => [])
+        : await fetchComps(deal.address, deal.city, deal.state, deal.zip, deal).catch(() => [])) || [];
+      send({ status: `Got ${comps.length} comps — ${deep ? 'running Sonnet deep analysis' : 'underwriting'}...` });
 
-    const uw = await underwriteDeal(deal, comps, false, deep || false);
-    send({ done: true, underwrite: uw });
-    res.end();
+      const uw = await underwriteDeal(deal, comps, false, deep || false);
+      send({ done: true, underwrite: uw });
+      res.end();
+    } finally { _uwInFlight.delete(_fk); }
   } catch(e) {
     console.error('Auto-underwrite error:', e.message);
     try { res.write(`data: ${JSON.stringify({ error: e.message })}\n\n`); res.end(); } catch {}
@@ -5399,6 +5414,7 @@ const AUTO_MAX_PER_CYCLE = parseInt(process.env.URBAN_AUTO_MAX_PER_CYCLE || '6',
 const AUTO_MAX_TRIES = 2;
 const AUTO_RETRY_AFTER_MS = 6 * 3600 * 1000;
 const _autoTries = {};   // address key -> { n, at }
+const _uwInFlight = new Set();   // dealKey of properties being auto-underwritten right now (batch OR Derek's trigger) — one LLM spend each
 
 // Re-run the (cheap, Haiku) verdict for deals whose stored verdict was written before their asking
 // price was known. Math is recomputed every serve anyway; this makes the verdict/score match it, and
@@ -5544,7 +5560,12 @@ async function serverAutoUnderwrite() {
       if (rlHit) break; // Stop if rate limited, resume next cycle
       if (dailySpend() >= DAILY_BUDGET_USD) { console.log('💰 Auto-batch stopping: daily API budget reached'); break; }
       const _k = (deal.address || '').toLowerCase().trim();
+      const _fk = dealKey(deal.address);
+      if (_uwInFlight.has(_fk)) continue;   // Derek's trigger is already underwriting this one — don't count it as a try, don't pay twice
+      // ...or finished it while this cycle was working through the batch (the "already done" list was built at cycle start)
+      if (Object.entries(underwrites).some(([k, v]) => v && v.verdict && (dealKey(k) === _fk || dealKey(v.deal && v.deal.address) === _fk))) continue;
       _autoTries[_k] = { n: ((_autoTries[_k] && _autoTries[_k].n) || 0) + 1, at: Date.now() };
+      _uwInFlight.add(_fk);
       try {
         // Gather comps then underwrite (same flow as SSE endpoint)
         send({ status: '⚡ Fetching comps...' }); // noop - no SSE in server batch
@@ -5578,7 +5599,7 @@ async function serverAutoUnderwrite() {
         } else {
           console.log(`⚠️ Server auto-batch: ${deal.address} failed: ${e.message}`);
         }
-      }
+      } finally { _uwInFlight.delete(_fk); }
     }
 
     if (successCount > 0) {
