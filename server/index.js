@@ -175,7 +175,7 @@ let _anthropic = null;
 let _dailyCalls = { count: 0, date: new Date().toDateString(), haiku: 0, sonnet: 0, usd: 0 };
 // Rough price per call: Sonnet ≈ 6¢; Haiku ≈ 1.5¢ for a full underwrite (big output) and 0.4¢ for short calls
 // (verdict refresh, review). The auto-underwriter stops at the daily budget; everything stops at 1.5x it (or 300 calls).
-const DAILY_BUDGET_USD = parseFloat(process.env.URBAN_DAILY_BUDGET_USD || '4') || 4;
+const DAILY_BUDGET_USD = parseFloat(process.env.URBAN_DAILY_BUDGET_USD || '3') || 3;
 function dailySpend() {
   return _dailyCalls.date === new Date().toDateString() ? _dailyCalls.usd : 0;
 }

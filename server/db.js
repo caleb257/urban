@@ -363,11 +363,14 @@ async function getSoldComps(zip, opts = {}) {
 
     if (minDate) { params.push(minDate); q += ` AND sold_date >= $${params.length}`; }
 
-    // Sort: most recent first, then highest price (renovated floats up)
-    q += ' ORDER BY sold_date DESC NULLS LAST, sold_price DESC';
-    params.push(limit); q += ` LIMIT $${params.length}`;
+    // Deduplicate by (address, sold_price) keeping the most recent sold_date,
+    // then sort the final set by sold_date DESC, sold_price DESC.
+    // DISTINCT ON requires matching leading ORDER BY, so we wrap in a subquery.
+    q += ' ORDER BY address, sold_price, sold_date DESC NULLS LAST';
+    params.push(limit);
+    const outer = `SELECT * FROM (${q}) AS deduped ORDER BY sold_date DESC NULLS LAST, sold_price DESC LIMIT $${params.length}`;
 
-    const { rows } = await pool.query(q, params);
+    const { rows } = await pool.query(outer, params);
     return rows;
   } catch(e) { console.error('getSoldComps err:', e.message); return []; }
 }
