@@ -401,6 +401,7 @@ NEEDSADDRESS{background:rgba(155,89,182,.12);color:#9b59b6;border:1px solid rgba
   </div>
 </div>
 
+<script src="/urban-rental.js?v=1"></script>
 <script>
 'use strict';
 
@@ -860,7 +861,7 @@ function renderDetail(tab) {
 let curSubtab = 'summary';
 const SUBTABS = [
   ['summary','Summary'], ['arv','ARV'], ['rehab','Rehab'],
-  ['financials','Financials'], ['property','Property'], ['flags','Flags']
+  ['financials','Financials'], ['rental','Rental'], ['property','Property'], ['flags','Flags']
 ];
 
 function renderOverviewWrap(d, uw, uid) {
@@ -888,6 +889,7 @@ function renderSubtabContent(d, uw, uid) {
   if (curSubtab === 'arv') return renderARVTab(d, uw, el);
   if (curSubtab === 'rehab') return renderRehabTab(d, uw, el);
   if (curSubtab === 'financials') return renderFinancialsTab(d, uw, el);
+  if (curSubtab === 'rental') return renderRentalTab(d, uw, el);
   if (curSubtab === 'property') return renderPropertyTab(d, el);
   if (curSubtab === 'flags') return renderFlagsTab(uw, el);
 }
@@ -1065,6 +1067,26 @@ function renderRehabTab(d, uw, el) {
 }
 
 // ── FINANCIALS TAB — full breakdown matching desktop's 4-card layout ──────────
+// Rental / BRRRR numbers. Every number comes from GET /api/rental/:uid — the same endpoint the desktop Rental tab reads —
+// and urban-rental.js only lays them out, so the two screens can't disagree.
+let rentalReq = 0;
+function renderRentalTab(d, uw, el) {
+  if (!window.UrbanRental) { el.innerHTML = emptyState('\u23F3', 'Loading\u2026'); return; }
+  if (!uw || !uw.verdict) { el.innerHTML = emptyState('\u26A1', 'Rental numbers show up once this deal is underwritten.'); return; }
+  const uid = d.uid || (d.address + '-' + d.dateReceived);
+  const mine = ++rentalReq;
+  el.innerHTML = '<div class="empty" style="padding:50px 32px"><div>Loading rental numbers\u2026</div></div>';
+  api('/api/rental/' + encodeURIComponent(uid)).then(function(rv) {
+    if (mine !== rentalReq || curSubtab !== 'rental') return;
+    const cur = document.getElementById('subtab-content');
+    if (cur) cur.innerHTML = window.UrbanRental.html(rv, { address: d.address });
+  }).catch(function() {
+    if (mine !== rentalReq || curSubtab !== 'rental') return;
+    const cur = document.getElementById('subtab-content');
+    if (cur) cur.innerHTML = emptyState('\u26A0\uFE0F', 'Could not load the rental numbers. Pull to refresh and try again.');
+  });
+}
+
 function renderFinancialsTab(d, uw, el) {
   if (!uw) { el.innerHTML = emptyState('⚡', 'Run a full underwrite to see full financials.'); return; }
   const f = uw.financials || {};

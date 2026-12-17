@@ -95,6 +95,7 @@ const fs = require('fs');
 const Anthropic = require('@anthropic-ai/sdk');
 const { google } = require('googleapis');
 const fetch = require('node-fetch');
+const { computeRentalView } = require('./rental');   // rental / BRRRR math — pure, no API calls
 
 const app = express();
 app.use((req, res, next) => {
@@ -127,14 +128,16 @@ app.get('/', (req, res) => {
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Expires', '0');
   res.setHeader('Surrogate-Control', 'no-store');
-  res.type('html').send(EMBEDDED_HTML.replace('<\/body>','<scr'+'ipt src="/urban-patch.js"><\/scr'+'ipt><\/body>'));
+  res.type('html').send(EMBEDDED_HTML.replace('<\/body>','<scr'+'ipt src="/urban-patch.js"><\/scr'+'ipt><scr'+'ipt src="/urban-rental.js?v=1"><\/scr'+'ipt><\/body>'));
 });
 
 // Version endpoint — shows deployed commit for verification
 
 // Public health endpoint — Railway healthcheck uses this (no auth required)
 // ── ADMIN: Clear Derek's Seen tab to force email reprocessing ────────────────app.get('/api/debug',requireAdmin,(req,res)=>res.json({globalDealsExists:typeof global.deals!=='undefined',globalDealsCount:Array.isArray(global.deals)?global.deals.length:'not array',liveDealsExists:typeof liveDeals!=='undefined'}));
-app.get('/health', (req, res) => res.json({ ok: true, ts: Date.now(), v: 'EMBEDDED_HTML_5a9e0de', htmlLen: EMBEDDED_HTML.length }));
+const BOOTED_AT = new Date().toISOString();
+app.get('/health', (req, res) => res.json({ ok: true, ts: Date.now(), v: 'EMBEDDED_HTML_5a9e0de', htmlLen: EMBEDDED_HTML.length,
+  commit: (process.env.RAILWAY_GIT_COMMIT_SHA || '').slice(0, 7) || null, bootedAt: BOOTED_AT }));
 
 // ── RECENT LOGS (admin only) ──────────────────────────────────────────────────
 // Keeps the last ~400 console lines in memory so the auto-underwriter can be checked without Railway access.
@@ -4071,6 +4074,45 @@ app.get('/api/underwrite/:uid', auth, async (req, res) => {
     return res.json(_out);
   } catch (e) { console.log('underwrite serve refresh failed:', e.message); }
   res.json(uw);
+});
+
+// Rental / BRRRR numbers for one property. Pure math on the CURRENT asking price, ARV, rehab and rent estimate — no API
+// call, nothing stored — and BOTH the desktop and the mobile Rental tab read this one endpoint, so they can't disagree.
+app.get('/api/rental/:uid', auth, async (req, res) => {
+  try {
+    const uid = decodeURIComponent(req.params.uid);
+    let uw = underwrites[uid];
+    if (!uw) {
+      const addr = uid.toLowerCase().trim();
+      const _want = dealKey(uid);
+      uw = Object.values(underwrites).find(u =>
+        (u.deal?.address || u.address || '').toLowerCase().trim() === addr ||
+        (_want && dealKey(u.deal?.address || u.address) === _want));
+    }
+    if (!uw && DB.isAvailable()) {
+      uw = await DB.getUnderwrite(uid).catch(() => null);
+      if (uw) underwrites[uw.deal?.address || uid] = uw;
+    }
+    if (!uw) return res.status(404).json({ error: 'Not underwritten yet' });
+    const _uidKey = uid.toLowerCase().trim();
+    const liveDeal = (global.deals || []).find(d =>
+      d.uid === uw.uid ||
+      (d.address || '').toLowerCase().trim() === (uw.deal?.address || '').toLowerCase().trim() ||
+      (d.address || '').toLowerCase().trim() === _uidKey ||
+      (d.uid || '').toLowerCase().trim() === _uidKey);
+    let _ask = parseFloat(liveDeal?.askingPrice) || 0;
+    if (!(_ask > 0)) _ask = parseFloat(uw.deal?.askingPrice) || 0;
+    if (_ask > 0 && _ask < 10000) _ask = _ask * 1000;            // K-format ("325" → 325000), same as the list and detail
+    const _view = Object.assign({}, uw, {
+      deal: Object.assign({}, uw.deal || {}, _ask > 0 ? { askingPrice: _ask } : {}),
+      financials: Object.assign({}, uw.financials || {}),
+    });
+    try { recomputeFinancials(_view); guardVerdict(_view); } catch (_e) { /* flip numbers are context only here */ }
+    res.json(computeRentalView(_view, liveDeal));
+  } catch (e) {
+    console.log('rental view failed:', e.message);
+    res.status(500).json({ error: 'Could not build the rental numbers' });
+  }
 });
 
 // Underwrite by uid (manual trigger from UI)
