@@ -1532,8 +1532,9 @@ function recomputeFinancials(uw) {
   const arv      = uw.arv?.urbanARV || 0;
   const repairs  = uw.rehab?.urbanEstimate || 0;
   const asking   = parseFloat(deal.askingPrice) || 0;
-  // MAO always comes from the CURRENT ARV + rehab (a stored MAO can be stale or built off the wholesaler's ARV)
-  const mao      = arv > 0 ? Math.round(arv * 0.7 - repairs) : (uw.financials?.mao || 0);
+  // MAO always comes from the CURRENT ARV + rehab (a stored MAO can be stale or built off the wholesaler's ARV).
+  // With no ARV there is no MAO — a stored one would just be "0 × 70% − rehab", a negative number that means nothing.
+  const mao      = arv > 0 ? Math.round(arv * 0.7 - repairs) : 0;
   const holdMonths = (uw.financials?.holdMonths) || 4;
 
   // ── ONE COST MODEL FOR EVERY SCREEN ────────────────────────────────────────────
@@ -1563,13 +1564,20 @@ function recomputeFinancials(uw) {
   const profit = arv > 0 && asking > 0 ? profitAt(asking) : null;
   const roi      = arv > 0 && asking > 0 ? parseFloat(((profit / (asking + repairs)) * 100).toFixed(1)) : 0;
   const wsARV    = uw.arv?.wholesalerARV || 0;
-  const arvGap   = wsARV ? Math.round(((wsARV - arv) / arv) * 100) : 0;
+  const arvGap   = wsARV && arv > 0 ? Math.round(((wsARV - arv) / arv) * 100) : 0;
+
+  // Cash CCG puts in at the table: the part of the price the hard-money loan does not cover, the points, and the
+  // rehab budget (the loan funds 90% of the PRICE only). Annualized return is profit on that cash, scaled to a year.
+  // Both used to be whatever the LLM wrote, which never matched the rest of the numbers.
+  const cashIn = asking > 0 ? Math.max(0, asking - fin.loan) + fin.points + repairs : 0;
 
   // Recalculate all financials from scratch with corrected numbers
   uw.financials = {
     ...uw.financials,
     mao,
-    overUnderMAO:       Math.round(asking - mao),
+    overUnderMAO:       arv > 0 ? Math.round(asking - mao) : 0,
+    cashToClose:        cashIn,
+    annualizedROI:      profit != null && cashIn > 0 ? parseFloat(((profit / cashIn) * (12 / holdMonths) * 100).toFixed(1)) : 0,
     netProfitAtAsking:  profit,
     netProfitAtMAO:     arv > 0 ? profitAt(mao) : 0,
     roi,
@@ -1624,6 +1632,46 @@ function recomputeFinancials(uw) {
   return { arv, repairs, asking, mao, profit, roi, wsARV, arvGap, costs };
 }
 
+// ── VERDICT GUARD ─────────────────────────────────────────────────────────────
+// The LLM writes the verdict from its own rough profit estimate, while the numbers on screen come from the one
+// deterministic cost model above (recomputeFinancials) — the more conservative of the two. Urban's own rule is
+// "BUY = profit ≥ 10% of asking (≥ $100K over $1M)", so a BUY/HOT whose DISPLAYED profit misses that minimum is
+// really a REVIEW ("negotiate toward MAO"), and one with no ARV / no asking price has nothing to stand on.
+// Only ever downgrades BUY/HOT, never touches a verdict a person set (manual override / chat correction), and is
+// pure math — so every device, and every re-serve of the same deal, gets the same answer. Call it right after
+// recomputeFinancials(). Idempotent: once downgraded the verdict is no longer BUY/HOT.
+function guardVerdict(uw) {
+  try {
+    const v = String(uw.verdict || '').toUpperCase();
+    if (v !== 'BUY' && v !== 'HOT') return false;
+    if (uw.verdictOverridden || uw.chatCorrected) return false;
+    const fin = uw.financials || {};
+    const arv = uw.arv?.urbanARV || 0;
+    const ask = parseFloat(uw.deal?.askingPrice) || 0;
+    const money = n => '$' + Math.round(n).toLocaleString('en-US');
+    let to = null, why = '';
+    if (!(arv > 0)) {
+      to = 'NEED COMPS'; why = 'there is no ARV to price it against';
+    } else if (!(ask > 0)) {
+      to = 'REVIEW'; why = 'there is no asking price to measure the profit against';
+    } else if (fin.meetsMinimumProfit === false) {
+      const min = ask >= 1000000 ? 100000 : Math.max(ask * 0.10, 20000);
+      to = 'REVIEW';
+      why = `profit at the ${money(ask)} ask is ${money(fin.netProfitAtAsking || 0)}, below the ${money(min)} minimum` +
+            (fin.mao > 0 ? ` — negotiate toward the ${money(fin.mao)} MAO` : '');
+    }
+    if (!to) return false;
+    const sc = parseInt(uw.score, 10);
+    const note = `Downgraded from ${v}${Number.isFinite(sc) ? ' (' + sc + '/10)' : ''}: ${why}.`;
+    uw.verdictGuard = { from: v, to, why };
+    uw.verdict = to;
+    uw.score = Math.min(Number.isFinite(sc) ? sc : 99, to === 'NEED COMPS' ? 5 : 6);
+    uw.verdictReason = note + (uw.verdictReason ? ' ' + uw.verdictReason : '');
+    uw.recommendation = '⚠️ ' + note + (uw.recommendation ? '\n\n' + uw.recommendation : '');
+    return true;
+  } catch (e) { return false; }
+}
+
 async function regenerateVerdict(uw) {
   const { arv, repairs, asking, mao, profit, roi, wsARV, arvGap } = recomputeFinancials(uw);
   const deal = uw.deal || {};
@@ -1658,9 +1706,11 @@ async function regenerateVerdict(uw) {
       uw.recommendation = parsed.recommendation || uw.recommendation;
       uw.offerStrategy  = parsed.offerStrategy  || uw.offerStrategy;
       uw.lastRegenAt   = new Date().toISOString();
+      delete uw.verdictGuard;   // a fresh verdict supersedes any earlier downgrade note (the guard below re-applies if needed)
     }
   } catch(e) { console.log('Regen Haiku call failed:', e.message); }
 
+  guardVerdict(uw);   // the verdict can't contradict the numbers it was just computed from
   return uw;
 }
 
@@ -2542,6 +2592,14 @@ OUTPUT: ONLY valid JSON, no markdown, no extra text..`;
                     'Value/investor buyers. 55 day DOM typical. Price sensitively high.',
     };
   } catch(e) { /* non-critical */ }
+
+  // ── FINAL NUMBERS + VERDICT GUARD ─────────────────────────────────────────────
+  // Store what every screen will show: the one deterministic cost model (same math the list/detail serve runs),
+  // and a verdict that can't contradict it. Done AFTER the rehab minimums above so profit uses the final rehab.
+  try {
+    recomputeFinancials(underwrite);
+    if (guardVerdict(underwrite)) console.log(`⚖️  Verdict guard: ${deal.address} → ${underwrite.verdict} (${underwrite.verdictGuard.why})`);
+  } catch (e) { console.log('Final financials/guard failed (keeping model numbers):', e.message); }
 
   underwrites[uid] = underwrite;
   // (JSON file removed — Postgres only)
@@ -3857,6 +3915,7 @@ app.get('/api/deals', auth, async (req, res) => {
       // Numbers: deterministic math on the CURRENT asking + stored ARV/rehab (no API call), so the
       // list always matches the detail view. Falls back to the stored numbers if anything is odd.
       let _fin = uw ? uw.financials : null;
+      let _verdictOut = uw ? uw.verdict : null, _scoreOut = uw ? uw.score : null;
       if (uw && uw.verdict) {
         try {
           const _ask2 = parseFloat(d.askingPrice) || 0;
@@ -3865,11 +3924,13 @@ app.get('/api/deals', auth, async (req, res) => {
             financials: Object.assign({}, uw.financials || {}),
           });
           recomputeFinancials(_view);
+          guardVerdict(_view);   // a BUY can't sit next to a profit that misses the minimum
           _fin = _view.financials;
+          _verdictOut = _view.verdict; _scoreOut = _view.score;
           if (_fin.netProfitAtAsking == null) _fin.netProfitAtAsking = 0;
         } catch (_e) { _fin = uw.financials; }
       }
-      const _sc = uw ? parseInt(uw.score, 10) : NaN;   // scores can be "8/10" strings — always send a number
+      const _sc = uw ? parseInt(_scoreOut, 10) : NaN;   // scores can be "8/10" strings — always send a number
       return {
         ...d,
         contact1Name:    d.contact1Name    || wsProfile?.name    || '',
@@ -3889,7 +3950,7 @@ app.get('/api/deals', auth, async (req, res) => {
           return { deals, arvInflation, rating, lastDeal: wsStat.lastDeal };
         })(),
         // Underwrite data
-        underwriteStatus: uw ? uw.verdict : (d.underwriteStatus || 'PENDING'),
+        underwriteStatus: uw ? _verdictOut : (d.underwriteStatus || 'PENDING'),
         underwriteScore:  Number.isFinite(_sc) ? _sc : null,
         score:            Number.isFinite(_sc) ? _sc : null,
         underwroteAt:     uw ? uw.underwroteAt : null,
@@ -3979,6 +4040,7 @@ app.get('/api/underwrite/:uid', auth, async (req, res) => {
           recommendation: _view.recommendation, offerStrategy: _view.offerStrategy,
           lastRegenAt: _view.lastRegenAt, deal: _view.deal, financials: _view.financials,
           negotiationLadder: _view.negotiationLadder, exitAnalysis: _view.exitAnalysis,
+          verdictGuard: _view.verdictGuard,
           verdictAsking: _ask,
         });
         if (_key) DB.saveUnderwrite(_key, uw).catch(() => {});
@@ -3986,15 +4048,19 @@ app.get('/api/underwrite/:uid', auth, async (req, res) => {
     } else {
       recomputeFinancials(_view);
     }
+    guardVerdict(_view);   // same guard the list applies — a BUY can't sit next to a profit that misses the minimum
     const _out = Object.assign({}, uw, {
       deal: _view.deal, financials: _view.financials,
       negotiationLadder: _view.negotiationLadder, exitAnalysis: _view.exitAnalysis,
+      // score as a number, exactly like the list (older records stored "5/10" strings)
+      verdict: _view.verdict, score: Number.isFinite(parseInt(_view.score, 10)) ? parseInt(_view.score, 10) : _view.score,
+      verdictReason: _view.verdictReason, recommendation: _view.recommendation, verdictGuard: _view.verdictGuard,
     });
     if (_out.financials.netProfitAtAsking == null) _out.financials.netProfitAtAsking = 0;
-    // Keep the live list row in step with the stored verdict
-    if (liveDeal && uw.verdict && liveDeal.underwriteStatus !== uw.verdict) {
-      liveDeal.underwriteStatus = uw.verdict;
-      liveDeal.score = uw.score;
+    // Keep the live list row in step with the verdict the screens show
+    if (liveDeal && _view.verdict && liveDeal.underwriteStatus !== _view.verdict) {
+      liveDeal.underwriteStatus = _view.verdict;
+      liveDeal.score = _view.score;
     }
     return res.json(_out);
   } catch (e) { console.log('underwrite serve refresh failed:', e.message); }
@@ -5367,7 +5433,7 @@ async function refreshStaleVerdicts(sheetDeals, max = 40) {
         verdict: view.verdict, score: view.score, verdictReason: view.verdictReason,
         recommendation: view.recommendation, offerStrategy: view.offerStrategy,
         lastRegenAt: view.lastRegenAt, deal: view.deal, financials: view.financials,
-        negotiationLadder: view.negotiationLadder, exitAnalysis: view.exitAnalysis, verdictAsking: ask,
+        negotiationLadder: view.negotiationLadder, exitAnalysis: view.exitAnalysis, verdictGuard: view.verdictGuard, verdictAsking: ask,
       });
       await DB.saveUnderwrite(key, uw).catch(() => {});
       n++;
